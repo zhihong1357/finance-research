@@ -80,10 +80,10 @@ known-first-party = ["finresearch", "tests"]
 
 # ---------------------------------------------------------------- pyright
 [tool.pyright]
-include = ["src", "tests"]
+include = ["src", "tests", "tools"]
 pythonVersion = "3.14"
 typeCheckingMode = "standard"
-strict = ["src"]
+strict = ["src", "tools"]
 venvPath = "."
 venv = ".venv"
 

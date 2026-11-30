@@ -1,0 +1,52 @@
+# 通知（决策 0026 第 2 步）：Telegram 单向推送，只发不收。
+# 出事时推一条（监控开的数据中断问题、质量检查的失败提醒），恢复时推一条"已恢复"；
+# 每周一 01:00 UTC 之后的第一次运行推一份周报；手动运行时推一条测试消息和一份简报。
+# 只用 GitHub 和 Telegram 的接口：不读写数据集，不装依赖，不运行 finresearch 的代码。
+# 没有配置 TELEGRAM_BOT_TOKEN 和 TELEGRAM_CHAT_ID 时什么都不做。设置方法见 docs/owner-guide.md。
+name: 通知
+
+on:
+  # 监控和质量检查通知开、关问题之后马上跑一次。它们用 GITHUB_TOKEN 开问题，
+  # 而 GITHUB_TOKEN 引起的 issues 事件不会触发任何工作流，所以这里不能监听 issues。
+  workflow_run:
+    workflows: ["监控", "质量检查通知"]
+    types: [completed]
+    branches: [main]
+  schedule:
+    - cron: "17 */3 * * *"  # 保底：上面的触发被 GitHub 推迟或漏掉时，最多晚几个小时
+  workflow_dispatch:  # 手动运行：推一条测试消息和一份简报
+
+permissions:
+  contents: read
+  issues: write  # 只用来给推送过的问题加标签，避免重复推送
+  actions: read  # 读运行记录，拼周报
+  pull-requests: read  # 读待合并的拉取请求
+
+concurrency:
+  group: notify
+  cancel-in-progress: false
+
+jobs:
+  notify:
+    name: 推送
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      # 检出的是 main 上的代码（workflow_run 也一样），不运行任何拉取请求里的代码
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+        with:
+          version: "0.11.32"
+          enable-cache: false
+
+      - name: 推送
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT: ${{ github.event_name }}
+        # 只用标准库，所以不装项目依赖
+        run: uv run --no-project --python 3.14 tools/notify.py "$EVENT"
