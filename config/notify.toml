@@ -1,0 +1,28 @@
+# Telegram 单向通知（决策 0026 第 2 步）的设置，由 tools/notify.py 读取。
+# 只发状态：问题的标题和链接、运行次数、日期。不发任何由数据得出的数值。
+
+[issues]
+# 带这些标记的问题才推送：监控开的数据中断问题，和质量检查的失败提醒。
+markers = ["<!-- finresearch:outage key=", "<!-- finresearch:quality-run:"]
+sent_label = "telegram-sent"            # 推过"出事了"之后加上，避免重复推送
+recovered_label = "telegram-recovered"  # 推过"已恢复"之后加上
+recovery_lookback_days = 30             # 只在最近这么多天里有过更新的已关闭问题中找"已恢复"
+
+[digest]
+weekday = 0                # 周报在每周哪一天之后的第一次运行时发出：0 是周一
+hour_utc = 1               # 当天几点（UTC）之后；01:00 UTC 是马来西亚时间 09:00
+lookback_days = 7          # 周报统计最近几天的运行
+previous_runs_days = 2     # 判断本周是否已发过周报时，往回查几天的本工作流运行
+milestones_shown = 2       # "接下来"一段最多列几个日期
+quiet_workflows = ["通知", "CI"]  # 不列进红绿灯的工作流（通知自己，以及拉取请求上的 CI）
+dont = "不要手动启动采集或其他数据工作流；想知道细节，在 Claude 里说“汇报”。"
+
+[telegram]
+api = "https://api.telegram.org"
+max_chars = 3800           # Telegram 一条消息最多 4096 个字符，留出余量
+timeout_seconds = 30
+
+[github]
+workflow = "notify.yml"    # 本工作流的文件名，用来查它自己以前的运行
+per_page = 100
+timeout_seconds = 30
