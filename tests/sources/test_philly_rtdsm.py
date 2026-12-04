@@ -8,7 +8,15 @@ from finresearch.core.time import utc
 from finresearch.data import vintages
 from finresearch.data.table import versions_as_of
 from finresearch.sources.base import SourceError
-from finresearch.sources.philly_rtdsm import ADAPTER, PAGE, SITE, known_by, parse, parse_rows
+from finresearch.sources.philly_rtdsm import (
+    ADAPTER,
+    PAGE,
+    SITE,
+    bound_of,
+    known_by,
+    parse,
+    parse_rows,
+)
 from tests.data.test_sheets import workbook
 from tests.sources.conftest import FakeServer
 
@@ -64,6 +72,54 @@ def test_each_query_sees_the_vintage_public_then() -> None:
     assert t.num_rows == 4
 
 
+# 2026-11-30: the December vintage was already out, so November's (bound December 1)
+# and December's were both public at the fetch.
+EARLY = utc(2026, 11, 30, 6, 41)
+EARLY_GRID: list[list[object]] = [
+    ["DATE", "ROUTPUT26M10", "ROUTPUT26M11", "ROUTPUT26M12"],
+    ["2026:Q1", 100.0, 100.5, 100.7],
+    ["2026:Q2", 101.0, 101.2, "#N/A"],  # missing from December: November's value stands
+    ["2026:Q3", "#N/A", 102.0, 102.4],
+]
+
+
+def test_vintages_clipped_to_the_same_fetch_are_one_version_the_newest_wins() -> None:
+    assert bound_of("ROUTPUT26M11", EARLY) == ("ROUTPUT", utc(2026, 12, 1))
+    assert bound_of("ROUTPUT26M12", EARLY) == ("ROUTPUT", utc(2027, 1, 1))
+    t = parse(workbook(EARLY_GRID), EARLY)  # before the fix: "two rows share keys"
+
+    def at(when: object) -> dict[date, Decimal]:
+        rows = versions_as_of(t, when).to_pylist()  # type: ignore[arg-type]
+        return {r["event_time"].date(): Decimal(r["value"]).scaleb(-r["value_scale"]) for r in rows}
+
+    # October's vintage, public from November 1.
+    assert at(utc(2026, 11, 1)) == {
+        date(2026, 1, 1): Decimal("100.0"),
+        date(2026, 4, 1): Decimal("101.0"),
+    }
+    # At the fetch: December's values, and November's where December has none.
+    assert at(EARLY) == {
+        date(2026, 1, 1): Decimal("100.7"),
+        date(2026, 4, 1): Decimal("101.2"),
+        date(2026, 7, 1): Decimal("102.4"),
+    }
+    # November's 100.5 for Q1 was never the newest value at any fetch: no row.
+    assert vintages.revisions(t, "ROUTPUT", date(2026, 1, 1)) == [
+        (utc(2026, 11, 1), Decimal("100.0")),
+        (EARLY, Decimal("100.7")),
+    ]
+    # Q1 twice, Q2 twice (101.0, then November's 101.2), Q3 once.
+    assert t.num_rows == 5
+
+
+def test_the_newest_vintage_wins_wherever_its_column_is() -> None:
+    reordered = [[row[0], row[3], row[1], row[2]] for row in EARLY_GRID]
+    assert (
+        parse(workbook(reordered), EARLY).fingerprint
+        == parse(workbook(EARLY_GRID), EARLY).fingerprint
+    )
+
+
 def test_monthly_observations() -> None:
     t = parse_rows([["DATE", "PCPI26M10"], ["2026:09", 330.123]], FETCHED)
     assert t.table.column("frequency").to_pylist() == ["M"]
@@ -82,6 +138,7 @@ def test_monthly_observations() -> None:
         ([["DATE", "X26M13"], ["2026:Q1", 1.0]], "names no month"),
         ([["DATE", "X26M8", "Y26M8"], ["2026:Q1", 1.0, 2.0]], "more than one variable"),
         ([["DATE", "X26M8"], ["2026:Q1", 1.0], ["2026:01", 1.0]], "monthly and quarterly"),
+        ([["DATE", "X26M8"], ["2026:Q1", 1.0], ["2026:Q1", 2.0]], "listed twice"),
         # A vintage dated before the period ended would be a look into the future.
         ([["DATE", "X26M2"], ["2026:Q1", 1.0]], "before it ends"),
     ],

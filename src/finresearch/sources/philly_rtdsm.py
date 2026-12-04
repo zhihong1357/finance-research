@@ -17,6 +17,13 @@ when we fetch them (the data set is updated as the agencies publish), so
 ``available_at`` is the earlier of the bound and the fetch time: we saw the
 values then, so they were public then.
 
+Several vintages can be clipped to the same fetch: on 2026-11-30 the data set
+already had the December 2026 vintage, so November's (bound December 1) and
+December's were both public at the fetch. They are one version, the one the
+public saw at that instant: for each period, the value of the newest of them
+that has one (a period missing from the newest sees the one before, as a
+missing value does between versions).
+
 Two-digit vintage years take the century that puts them no later than the
 fetch: ``64`` is 1964 and ``26`` is 2026 when fetched in 2026.
 
@@ -34,6 +41,7 @@ Terms: research use is allowed; the files stay in the private dataset
 import html
 import re
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Any
 
@@ -78,8 +86,12 @@ def vintage_year(yy: int, fetched_at: datetime) -> int:
     return year - _CENTURY if year > fetched_at.year else year
 
 
-def known_by(header: str, fetched_at: datetime) -> tuple[str, datetime]:
-    """The series and the ``available_at`` of a vintage column such as ``ROUTPUT65M11``."""
+def bound_of(header: str, fetched_at: datetime) -> tuple[str, datetime]:
+    """The series of a vintage column such as ``ROUTPUT65M11`` and its vintage's bound.
+
+    The bound is the first instant of the month after the vintage's month, not
+    clipped to the fetch: it orders vintages from oldest to newest.
+    """
     m = _HEADER.match(header)
     if m is None:
         raise SourceError(f"{SOURCE}: {header!r} is not a vintage column")
@@ -88,8 +100,13 @@ def known_by(header: str, fetched_at: datetime) -> tuple[str, datetime]:
     if not 1 <= month <= _MONTHS:
         raise SourceError(f"{SOURCE}: {header!r} names no month")
     after = month_start(date(year, month, 1), 1)
-    bound = datetime(after.year, after.month, after.day, tzinfo=UTC)
-    return m["series"], min(bound, fetched_at)
+    return m["series"], datetime(after.year, after.month, after.day, tzinfo=UTC)
+
+
+def known_by(header: str, fetched_at: datetime) -> tuple[str, datetime]:
+    """The series and the ``available_at`` of a vintage column such as ``ROUTPUT65M11``."""
+    series, bound = bound_of(header, fetched_at)
+    return series, min(bound, fetched_at)
 
 
 def period(label: object) -> tuple[date, Frequency]:
@@ -119,33 +136,64 @@ def parse_rows(cells: list[list[sheets.Cell]], fetched_at: datetime) -> PitTable
     periods = [period(r[0]) for r in cells[1:]]
     if len({f for _, f in periods}) > 1:
         raise SourceError(f"{SOURCE}: monthly and quarterly periods in one sheet")
+    columns = [_column(cells, periods, col, h, fetched_at) for col, h in enumerate(headers, 1)]
+    columns = [c for c in columns if c.texts]
+    if len({c.series for c in columns}) > 1:
+        raise SourceError(f"{SOURCE}: more than one variable in one workbook")
+    by_known: dict[datetime, list[_Column]] = {}
+    for c in columns:
+        by_known.setdefault(min(c.bound, fetched_at), []).append(c)
     tables: list[PitTable] = []
-    for col, header in enumerate(headers, start=1):
-        series, known = known_by(header, fetched_at)
-        starts: list[date] = []
-        texts: list[str] = []
-        for (start, _), row in zip(periods, cells[1:], strict=True):
-            cell = row[col] if col < len(row) else None
-            if cell is None or cell == "" or cell == MISSING:
-                continue
-            if not isinstance(cell, float | int) or isinstance(cell, bool):
-                raise SourceError(f"{SOURCE}: {header} {start}: {cell!r} is not a number")
-            starts.append(start)
-            texts.append(sheets.number_text(cell))
-        if not starts:
-            continue
+    for known, group in by_known.items():
+        newest = max(group, key=lambda c: c.bound)
+        texts: dict[date, str] = {}
+        for c in sorted(group, key=lambda c: c.bound):  # newer vintages overwrite older ones
+            texts.update(c.texts)
         try:
-            values = fixed.parse(texts, floats=True, trim=True)
+            values = fixed.parse(list(texts.values()), floats=True, trim=True)
             tables.append(
                 vintages.versions(
-                    TABLE, series, periods[0][1], starts, values, [known] * len(starts), fetched_at
+                    TABLE,
+                    newest.series,
+                    periods[0][1],
+                    list(texts),
+                    values,
+                    [known] * len(texts),
+                    fetched_at,
                 )
             )
         except (FixedPointError, VintageError) as exc:
-            raise SourceError(f"{SOURCE}: {header}: {exc}") from exc
-    if len({t.table.column("series")[0].as_py() for t in tables}) > 1:
-        raise SourceError(f"{SOURCE}: more than one variable in one workbook")
+            raise SourceError(f"{SOURCE}: {newest.header}: {exc}") from exc
     return vintages.compact(vintages.concat(TABLE, tables))
+
+
+@dataclass(frozen=True)
+class _Column:
+    header: str
+    series: str
+    bound: datetime
+    texts: dict[date, str]  # period start -> the value as decimal text, in sheet order
+
+
+def _column(
+    cells: list[list[sheets.Cell]],
+    periods: list[tuple[date, Frequency]],
+    col: int,
+    header: str,
+    fetched_at: datetime,
+) -> _Column:
+    series, bound = bound_of(header, fetched_at)
+    texts: dict[date, str] = {}
+    for (start, _), row in zip(periods, cells[1:], strict=True):
+        cell = row[col] if col < len(row) else None
+        if cell is None or cell == "" or cell == MISSING:
+            continue
+        if not isinstance(cell, float | int) or isinstance(cell, bool):
+            raise SourceError(f"{SOURCE}: {header} {start}: {cell!r} is not a number")
+        if start in texts:
+            raise SourceError(f"{SOURCE}: {header}: the period from {start} is listed twice")
+        texts[start] = sheets.number_text(cell)
+    return _Column(header, series, bound, texts)
 
 
 ADAPTER = Adapter(SOURCE, fetch, parse)
