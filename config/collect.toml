@@ -129,4 +129,5 @@ scheduled_workflows = [
   ".github/workflows/backup.yml",
   ".github/workflows/quality.yml",
   ".github/workflows/recorded.yml",
+  ".github/workflows/notify.yml",
 ]

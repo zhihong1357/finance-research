@@ -51,6 +51,15 @@ def test_the_configuration_matches_the_workflows_and_the_registry() -> None:
         assert src["group"] in CFG["groups"]
 
 
+def test_every_scheduled_workflow_is_kept_alive() -> None:
+    # GitHub disables the schedules of a quiet public repository; the monitor re-enables
+    # only the workflows listed in the configuration, so each one with a schedule is listed.
+    kept = set(CFG["monitor"]["scheduled_workflows"])
+    for path in sorted((REPO / ".github/workflows").glob("*.yml")):
+        if re.search(r"^\s*schedule:", path.read_text(encoding="utf-8"), re.MULTILINE):
+            assert f".github/workflows/{path.name}" in kept, path.name
+
+
 def test_a_run_keeps_the_raw_bytes_and_pushes_them(tmp_path: Path) -> None:
     remote = DirectoryRemote(tmp_path / "remote")
     result = run_source("heartbeat.canary", CFG, remote, LIMITS, tmp_path / "work", NOW)
