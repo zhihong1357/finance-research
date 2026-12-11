@@ -38,6 +38,8 @@ GRID: list[list[object]] = [
         ("RUC65Q4", "RUC", utc(1965, 12, 1)),  # the fourth quarter's middle month is November
         ("RUC26Q1", "RUC", utc(2026, 3, 1)),
         ("P26M11", "P", FETCHED),  # not over yet when fetched: public by the fetch
+        ("P27M1", "P", FETCHED),  # January 2027's, out early: 2027, not 1927
+        ("P65M1", "P", utc(1965, 2, 1)),  # 2065 is more than a year after the fetch
     ],
 )
 def test_a_vintage_is_known_by_the_end_of_its_month(
@@ -183,3 +185,14 @@ def test_a_correction_to_an_old_vintage_wins_when_merged_latest() -> None:
         utc(2026, 9, 1),
         Decimal("99.9"),
     )
+
+
+def test_january_out_in_december_is_the_next_year() -> None:
+    # The data set has put out the next month's vintage before the month began; in
+    # December that vintage's year is the next one. Read as 1927, its values would
+    # be public before their periods ended, and the workbook was refused.
+    december = utc(2026, 12, 28, 6, 41)
+    grid = [["DATE", "ROUTPUT26M12", "ROUTPUT27M1"], ["2026:Q3", 102.4, 102.5]]
+    assert bound_of("ROUTPUT27M1", december) == ("ROUTPUT", utc(2027, 2, 1))
+    t = parse(workbook(grid), december)
+    assert vintages.revisions(t, "ROUTPUT", date(2026, 7, 1)) == [(december, Decimal("102.5"))]
