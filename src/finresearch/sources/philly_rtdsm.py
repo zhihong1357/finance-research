@@ -25,7 +25,9 @@ that has one (a period missing from the newest sees the one before, as a
 missing value does between versions).
 
 Two-digit vintage years take the century that puts them no later than the
-fetch: ``64`` is 1964 and ``26`` is 2026 when fetched in 2026.
+year after the fetch: a vintage can come out before its month (December 2026's
+was out by November 30), so January's can be fetched in December. ``64`` is
+1964, ``26`` is 2026 and ``27`` is 2027 when fetched in 2026.
 
 Levels are as published. Index levels (prices, hours) change base period from
 one vintage to another, so compare growth rates within one vintage, not levels
@@ -64,6 +66,7 @@ _PERIOD_Q = re.compile(r"^(?P<y>\d{4}):Q(?P<q>[1-4])$")
 _PERIOD_M = re.compile(r"^(?P<y>\d{4}):(?P<m>\d{2})$")
 _MONTHS_PER_QUARTER = 3
 _CENTURY = 100
+_YEARS_AHEAD = 1  # a vintage fetched before its month can belong to the next year
 _MONTHS = 12
 
 
@@ -83,7 +86,7 @@ def fetch(config: Mapping[str, Any], now: datetime) -> list[Response]:
 
 def vintage_year(yy: int, fetched_at: datetime) -> int:
     year = fetched_at.year // _CENTURY * _CENTURY + yy
-    return year - _CENTURY if year > fetched_at.year else year
+    return year - _CENTURY if year > fetched_at.year + _YEARS_AHEAD else year
 
 
 def bound_of(header: str, fetched_at: datetime) -> tuple[str, datetime]:
