@@ -33,3 +33,5 @@
 | [0025](0025-expected-maximum-of-trials.md) | 试验次数的折损：直接算"相关试验里最好那个的预期值" | 已采纳 |
 | [0026](0026-owner-interface.md) | 所有者怎样使用系统：使用手册、固定格式的简报、Telegram 单向通知 | 已采纳 |
 | [0027](0027-momentum-control-on-forward-data.md) | 阳性对照 (b) 横截面动量改在前向数据上检验 | 已采纳 |
+| [0028](0028-gates-enforced-before-registration.md) | 注册第一张真实假说卡之前，检验关卡改由机器执行；AI 的后见之明封顶在 E2；账本公开存指纹、私有存数字 | 已采纳 |
+| [0029](0029-volatility-control-measure-first.md) | 阳性对照 (c) 先在探索集量离散度，再按事先写定的规则选确认集或前向检验 | 已采纳 |
