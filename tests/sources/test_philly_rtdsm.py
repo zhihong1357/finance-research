@@ -1,4 +1,5 @@
-from datetime import date
+import random
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 import httpx2
@@ -6,7 +7,7 @@ import pytest
 
 from finresearch.core.time import utc
 from finresearch.data import vintages
-from finresearch.data.table import versions_as_of
+from finresearch.data.table import PitTable, versions_as_of
 from finresearch.sources.base import SourceError
 from finresearch.sources.philly_rtdsm import (
     ADAPTER,
@@ -15,6 +16,7 @@ from finresearch.sources.philly_rtdsm import (
     bound_of,
     known_by,
     parse,
+    parse_history,
     parse_rows,
 )
 from tests.data.test_sheets import workbook
@@ -196,3 +198,185 @@ def test_january_out_in_december_is_the_next_year() -> None:
     assert bound_of("ROUTPUT27M1", december) == ("ROUTPUT", utc(2027, 2, 1))
     t = parse(workbook(grid), december)
     assert vintages.revisions(t, "ROUTPUT", date(2026, 7, 1)) == [(december, Decimal("102.5"))]
+
+
+MID = utc(2026, 11, 16, 6, 41)
+LATER = utc(2026, 12, 7, 6, 41)
+# EARLY_GRID as fetched before December's vintage was out.
+NOVEMBER_GRID = [row[:3] for row in EARLY_GRID]
+
+
+def _changed(grid: list[list[object]], col: int, values: list[object]) -> list[list[object]]:
+    out = [row[:] for row in grid]
+    for row, v in zip(out[1:], values, strict=True):
+        row[col] = v
+    return out
+
+
+def _history(*fetches: tuple[datetime, list[list[object]]]) -> PitTable:
+    tables = list(parse_history((workbook(g), when, "u") for when, g in fetches))
+    return vintages.compact(vintages.merge("macro.rtdsm", tables, vintages.Conflicts.LATEST))
+
+
+def _one_by_one(*fetches: tuple[datetime, list[list[object]]]) -> PitTable:
+    tables = [parse(workbook(g), when) for when, g in fetches]
+    return vintages.compact(vintages.merge("macro.rtdsm", tables, vintages.Conflicts.LATEST))
+
+
+def _q(t: PitTable, quarter: int) -> list[tuple[datetime, Decimal]]:
+    return vintages.revisions(t, "ROUTPUT", date(2026, quarter * 3 - 2, 1))
+
+
+def test_a_vintage_out_early_is_public_from_the_first_fetch_that_showed_it() -> None:
+    fetches = [(MID, NOVEMBER_GRID), (EARLY, EARLY_GRID), (LATER, EARLY_GRID)]
+    t = _history(*fetches)
+    assert _q(t, 1) == [
+        (utc(2026, 11, 1), Decimal("100.0")),
+        (MID, Decimal("100.5")),
+        (EARLY, Decimal("100.7")),
+    ]
+    assert _q(t, 2) == [(utc(2026, 11, 1), Decimal("101.0")), (MID, Decimal("101.2"))]
+    assert _q(t, 3) == [(MID, Decimal("102.0")), (EARLY, Decimal("102.4"))]
+    # Each fetch on its own dates November's vintage at its bound in the December
+    # fetch: its values came back from December 1 until that fetch.
+    assert _q(_one_by_one(*fetches), 1) == [
+        (utc(2026, 11, 1), Decimal("100.0")),
+        (MID, Decimal("100.5")),
+        (EARLY, Decimal("100.7")),
+        (utc(2026, 12, 1), Decimal("100.5")),
+        (LATER, Decimal("100.7")),
+    ]
+
+
+def test_a_vintage_changed_before_its_bound_is_new_from_the_fetch_that_showed_the_change() -> None:
+    revised = _changed(EARLY_GRID, 3, [100.8, "#N/A", 102.4])  # December's Q1 changes
+    t = _history((MID, NOVEMBER_GRID), (EARLY, EARLY_GRID), (LATER, revised))
+    assert _q(t, 1)[-2:] == [(EARLY, Decimal("100.7")), (LATER, Decimal("100.8"))]
+    # Back to what it was: new again from that fetch, not from its first sighting.
+    back = utc(2026, 12, 14, 6, 41)
+    t = _history((MID, NOVEMBER_GRID), (EARLY, EARLY_GRID), (LATER, revised), (back, EARLY_GRID))
+    assert _q(t, 1)[-3:] == [
+        (EARLY, Decimal("100.7")),
+        (LATER, Decimal("100.8")),
+        (back, Decimal("100.7")),
+    ]
+
+
+def test_a_correction_after_the_bound_stays_behind_a_newer_vintage() -> None:
+    # November's vintage corrected in a December fetch: dated at its bound, December 1,
+    # as one fetch dates it, while December's vintage has been public since 11-30.
+    corrected = _changed(EARLY_GRID, 2, [100.6, 101.3, 102.0])
+    t = _history((MID, NOVEMBER_GRID), (EARLY, EARLY_GRID), (LATER, corrected))
+    # Q1: December's 100.7 still wins; the corrected 100.6 never shows.
+    assert _q(t, 1) == [
+        (utc(2026, 11, 1), Decimal("100.0")),
+        (MID, Decimal("100.5")),
+        (EARLY, Decimal("100.7")),
+    ]
+    # Q2: December has no value, so November's corrected 101.3 from its bound.
+    assert _q(t, 2) == [
+        (utc(2026, 11, 1), Decimal("101.0")),
+        (MID, Decimal("101.2")),
+        (utc(2026, 12, 1), Decimal("101.3")),
+    ]
+
+
+@pytest.mark.parametrize(("grid", "when"), [(GRID, FETCHED), (EARLY_GRID, EARLY)])
+def test_the_history_of_one_workbook_is_its_parse(grid: list[list[object]], when: datetime) -> None:
+    (only,) = parse_history([(workbook(grid), when, "u")])
+    assert vintages.compact(only).fingerprint == parse(workbook(grid), when).fingerprint
+
+
+def test_without_a_vintage_out_before_the_one_before_it_the_two_ways_agree() -> None:
+    # August's Q1 corrected after its bound. September's equal 100.0 was a repeat in
+    # the first fetch; once August's is 99.9 it is a revision of its own.
+    corrected = _changed(GRID, 1, [99.9, "#N/A", "#N/A"])
+    fetches = [(FETCHED, GRID), (utc(2026, 11, 22, 6, 41), corrected)]
+    t, u = _history(*fetches), _one_by_one(*fetches)
+    assert _q(t, 1) == [
+        (utc(2026, 9, 1), Decimal("99.9")),
+        (utc(2026, 10, 1), Decimal("100.0")),
+        (FETCHED, Decimal("100.5")),
+    ]
+    public = ["series", "frequency", "event_time", "available_at", "value", "value_scale"]
+    assert t.table.select(public).equals(u.table.select(public))
+    # Only when we first had September's 100.0 differs: the first fetch showed it,
+    # but fetch by fetch it was dropped there as a repeat of August's.
+    first = (
+        t.table.column("ingested_at").to_pylist()[1],
+        u.table.column("ingested_at").to_pylist()[1],
+    )
+    assert first == (FETCHED, utc(2026, 11, 22, 6, 41))
+
+
+def test_the_history_must_be_in_fetch_order() -> None:
+    with pytest.raises(SourceError, match="not in the order"):
+        list(parse_history([(workbook(GRID), MID, "u"), (workbook(GRID), FETCHED, "u")]))
+
+
+def _public_view(t: PitTable, when: datetime) -> dict[date, Decimal]:
+    rows = versions_as_of(t, when).to_pylist()
+    return {r["event_time"].date(): Decimal(r["value"]).scaleb(-r["value_scale"]) for r in rows}
+
+
+def _random_history(
+    rng: random.Random,
+) -> tuple[list[tuple[datetime, list[list[object]]]], dict[datetime, dict[date, Decimal]]]:
+    """Fetches of a made-up workbook, and what the public saw at each instant that matters.
+
+    Vintages 2026-01 to 2026-12 of four 2025 quarters; each comes out on its bound or
+    up to 40 days before (December 2026's was out by November 30), never before the
+    one before it, and never changes. About one fetch a week. A vintage is public from
+    the earlier of its bound and the first fetch that showed it; the public sees, for
+    each quarter, the newest public vintage that has a value.
+    """
+    quarters = [date(2025, q * 3 - 2, 1) for q in range(1, 5)]
+    bounds = [utc(2026 + month // 12, month % 12 + 1, 1) for month in range(1, 13)]
+    vintage_values: list[dict[date, Decimal]] = []
+    out_at: list[datetime] = []
+    for bound in bounds:
+        early = bound - timedelta(days=rng.choice([0, 10, 33, 40]))
+        out_at.append(max([early, *out_at[-1:]]))
+        vintage_values.append(
+            {q: Decimal(rng.randrange(1000, 1100)) / 10 for q in quarters if rng.random() < 0.8}
+        )
+    fetch_times = sorted(
+        utc(2026, 1, 20) + timedelta(hours=rng.randrange(0, 360 * 24)) for _ in range(50)
+    )
+    fetches: list[tuple[datetime, list[list[object]]]] = []
+    public: list[datetime | None] = [None] * 12
+    for when in fetch_times:
+        shown = [m for m in range(12) if out_at[m] <= when]
+        if not shown:
+            continue
+        grid: list[list[object]] = [["DATE", *(f"ROUTPUT26M{m + 1}" for m in shown)]]
+        for i, q in enumerate(quarters):
+            cells: list[object] = [f"2025:Q{i + 1}"]
+            cells += [float(vintage_values[m].get(q, 0)) or "#N/A" for m in shown]
+            grid.append(cells)
+        fetches.append((when, grid))
+        for m in shown:
+            public[m] = public[m] or min(bounds[m], when)
+    # Every instant a view can change at: when each vintage was public, each bound
+    # (one fetch dates a vintage it shows after its bound there), each fetch.
+    instants = sorted({t for t in public if t is not None} | set(bounds) | {w for w, _ in fetches})
+    seen: dict[datetime, dict[date, Decimal]] = {}
+    for t in instants:
+        view: dict[date, Decimal] = {}
+        for m in range(12):  # oldest to newest: the newest with a value wins
+            p = public[m]
+            if p is not None and p <= t:
+                view.update(vintage_values[m])
+        seen[t] = view
+    return fetches, seen
+
+
+def test_merged_history_matches_what_the_public_saw() -> None:
+    stale = 0
+    for seed in range(10):
+        fetches, seen = _random_history(random.Random(seed))
+        t, u = _history(*fetches), _one_by_one(*fetches)
+        for when, view in seen.items():
+            assert _public_view(t, when) == view, (seed, when)
+            stale += _public_view(u, when) != view
+    assert stale  # fetch by fetch, an older vintage comes back somewhere

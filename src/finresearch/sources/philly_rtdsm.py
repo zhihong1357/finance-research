@@ -24,6 +24,17 @@ public saw at that instant: for each period, the value of the newest of them
 that has one (a period missing from the newest sees the one before, as a
 missing value does between versions).
 
+Across fetches, a vintage that came out before its bound is public from the
+first fetch that showed it, not from each later one. The 2026-12-07 fetch alone
+dates November's vintage at its bound (December 1) and December's at the fetch;
+merged with the 11-30 fetch, that put November's values back from December 1 to
+7, after December's had been public. ``parse_history`` reads every stored
+workbook, oldest fetch first, and keeps from each only the versions that show
+something new: a vintage seen for the first time, or with values that changed.
+Those versions are dated as one fetch dates them, so no value is dated earlier
+than a single fetch would date it. A vintage corrected after its bound joins the
+newer vintages already public then, so the newest still wins.
+
 Two-digit vintage years take the century that puts them no later than the
 year after the fetch: a vintage can come out before its month (December 2026's
 was out by November 30), so January's can be fetched in December. ``64`` is
@@ -40,9 +51,10 @@ Terms: research use is allowed; the files stay in the private dataset
 (docs/architecture.md 7.5).
 """
 
+import hashlib
 import html
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Any
@@ -123,16 +135,61 @@ def period(label: object) -> tuple[date, Frequency]:
 
 def parse(content: bytes, fetched_at: datetime) -> PitTable:
     """One workbook -> every value of every vintage, repeats within it dropped."""
-    try:
-        cells = sheets.rows(content)
-    except SheetError as exc:
-        raise SourceError(f"{SOURCE}: {exc}") from exc
-    return parse_rows(cells, fetched_at)
+    return parse_rows(_cells(content), fetched_at)
 
 
 def parse_rows(cells: list[list[sheets.Cell]], fetched_at: datetime) -> PitTable:
     """The cells of a workbook's sheet (``DATE`` column, then one column per vintage)."""
     fetched_at = ensure_utc(fetched_at)
+    periods, columns = _columns(cells, fetched_at)
+    return vintages.compact(_table(periods, _groups(columns, fetched_at), fetched_at))
+
+
+def parse_history(items: Iterable[tuple[bytes, datetime, str]]) -> Iterator[PitTable]:
+    """Every stored workbook (content, fetch time, URL), oldest fetch first -> one table each.
+
+    Each table holds the versions of its workbook that show something new: a
+    vintage seen for the first time or with changed values, grouped as
+    ``parse`` groups it. A vintage shown again unchanged is not dated again.
+    The tables keep repeats: a value equal to an older vintage's can stand
+    alone once that one is corrected, so compact only after merging.
+    """
+    # vintage (series, bound) -> digest of its values, and when those were first public
+    public: dict[tuple[str, datetime], tuple[bytes, datetime]] = {}
+    last: datetime | None = None
+    for content, fetched_at, _ in items:
+        fetched_at = ensure_utc(fetched_at)
+        if last is not None and fetched_at < last:
+            raise SourceError(f"{SOURCE}: the workbooks are not in the order they were fetched")
+        last = fetched_at
+        periods, columns = _columns(_cells(content), fetched_at)
+        new: set[datetime] = set()
+        for c in columns:
+            vintage, digest, known = (c.series, c.bound), c.digest(), min(c.bound, fetched_at)
+            if vintage not in public or public[vintage][0] != digest:
+                public[vintage] = (digest, known)
+                new.add(known)
+        groups = _groups(columns, fetched_at)
+        for known in new:
+            newest = max(c.bound for c in groups[known])
+            # Newer vintages already public then still win over a correction dated at its bound.
+            groups[known] += [
+                c for c in columns if c.bound > newest and public[(c.series, c.bound)][1] <= known
+            ]
+        yield _table(periods, {k: g for k, g in groups.items() if k in new}, fetched_at)
+
+
+def _cells(content: bytes) -> list[list[sheets.Cell]]:
+    try:
+        return sheets.rows(content)
+    except SheetError as exc:
+        raise SourceError(f"{SOURCE}: {exc}") from exc
+
+
+def _columns(
+    cells: list[list[sheets.Cell]], fetched_at: datetime
+) -> tuple[list[tuple[date, Frequency]], list[_Column]]:
+    """The sheet's periods and its vintage columns that have values, checked."""
     if not cells or not cells[0] or str(cells[0][0]).strip().upper() != "DATE":
         raise SourceError(f"{SOURCE}: the first column is not DATE")
     headers = [str(h).strip() for h in cells[0][1:]]
@@ -143,9 +200,23 @@ def parse_rows(cells: list[list[sheets.Cell]], fetched_at: datetime) -> PitTable
     columns = [c for c in columns if c.texts]
     if len({c.series for c in columns}) > 1:
         raise SourceError(f"{SOURCE}: more than one variable in one workbook")
+    return periods, columns
+
+
+def _groups(columns: list[_Column], fetched_at: datetime) -> dict[datetime, list[_Column]]:
+    """The columns by when they were public: the earlier of the bound and the fetch."""
     by_known: dict[datetime, list[_Column]] = {}
     for c in columns:
         by_known.setdefault(min(c.bound, fetched_at), []).append(c)
+    return by_known
+
+
+def _table(
+    periods: list[tuple[date, Frequency]],
+    by_known: dict[datetime, list[_Column]],
+    fetched_at: datetime,
+) -> PitTable:
+    """One version per group, public at its instant: each period from the newest vintage."""
     tables: list[PitTable] = []
     for known, group in by_known.items():
         newest = max(group, key=lambda c: c.bound)
@@ -167,7 +238,7 @@ def parse_rows(cells: list[list[sheets.Cell]], fetched_at: datetime) -> PitTable
             )
         except (FixedPointError, VintageError) as exc:
             raise SourceError(f"{SOURCE}: {newest.header}: {exc}") from exc
-    return vintages.compact(vintages.concat(TABLE, tables))
+    return vintages.concat(TABLE, tables)
 
 
 @dataclass(frozen=True)
@@ -176,6 +247,11 @@ class _Column:
     series: str
     bound: datetime
     texts: dict[date, str]  # period start -> the value as decimal text, in sheet order
+
+    def digest(self) -> bytes:
+        """A short stand-in for the column's values, to tell when they change."""
+        text = "\n".join(f"{start.isoformat()} {v}" for start, v in sorted(self.texts.items()))
+        return hashlib.sha256(text.encode()).digest()
 
 
 def _column(
@@ -199,4 +275,4 @@ def _column(
     return _Column(header, series, bound, texts)
 
 
-ADAPTER = Adapter(SOURCE, fetch, parse)
+ADAPTER = Adapter(SOURCE, fetch, parse, parse_history=parse_history)
