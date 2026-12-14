@@ -5,20 +5,12 @@ from pathlib import Path
 
 import pytest
 
-from finresearch.core.fingerprint import canonical_json
+from finresearch.core.fingerprint import canonical_json, digest_value
 from finresearch.core.time import utc
 from finresearch.registry.appendonly import check_append_only
-from finresearch.registry.ledger import append_trial
 from finresearch.registry.models import Segment
 from finresearch.registry.validate import TRIALS, check
-from tests.registry.conftest import (
-    CONFIG,
-    OUTPUT,
-    manifest,
-    registered,
-    write_registry,
-    write_report,
-)
+from tests.registry.conftest import append_sealed, registered, write_registry
 
 GIT = shutil.which("git") or "git"
 
@@ -40,17 +32,12 @@ def _commit(repo: Path, message: str) -> str:
 
 
 def _append(repo: Path, t: float, at_day: int) -> None:
-    trial = append_trial(
+    append_sealed(
         repo / TRIALS,
-        hypothesis="H-0001",
         segment=Segment.EXPLORATION,
-        manifest=manifest(),
-        config=CONFIG,
-        output_fingerprint=OUTPUT,
-        metrics={"t": t},
         recorded_at=utc(2026, 11, at_day),
+        metrics={"t": t},
     )
-    write_report(repo, trial)
 
 
 @pytest.fixture
@@ -72,7 +59,7 @@ def test_appending_is_allowed(repo: tuple[Path, str]) -> None:
 def test_a_consistently_rewritten_ledger_is_still_caught(repo: tuple[Path, str]) -> None:
     root, base = repo
     row = json.loads((root / TRIALS).read_bytes().splitlines()[0])
-    row["metrics"]["t"] = 4.2  # a better result, with a fresh, valid chain
+    row["metrics_fingerprint"] = str(digest_value({"t": 4.2}))  # a better result, a valid chain
     (root / TRIALS).write_bytes(canonical_json({**row, "prev": None}) + b"\n")
     assert check(root) == []  # the hash chain alone cannot see this
     problems = check_append_only(root, base)

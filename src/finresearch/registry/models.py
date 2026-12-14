@@ -2,6 +2,7 @@
 
 import math
 import re
+from collections.abc import Mapping
 from datetime import date, datetime, timedelta
 from enum import StrEnum
 from itertools import pairwise
@@ -47,6 +48,7 @@ BOUNDARY_ID = re.compile(r"B-\d{4}")
 DECISION_RECORD = re.compile(r"\d{4}")  # a decision record in docs/decisions/
 COMMIT = re.compile(r"[0-9a-f]{40}")
 SOURCE_ID = re.compile(r"[a-z0-9]+(\.[a-z0-9_]+)+")
+SYNTHETIC_URL = "synthetic://"  # the scheme of sources that generate their data
 
 HypothesisId = Annotated[str, StringConstraints(pattern=HYPOTHESIS_ID.pattern)]
 TrialId = Annotated[str, StringConstraints(pattern=TRIAL_ID.pattern)]
@@ -306,6 +308,15 @@ class Segment(StrEnum):
 
 
 class TrialRecord(Strict):
+    """One line of the public trial ledger, ``registry/trials.jsonl``.
+
+    A trial on real data is *sealed* (decision 0028 item 19): its metrics and its
+    report are in the private ledger (``registry.private``), and the public line
+    carries ``metrics_fingerprint`` with ``metrics`` left empty. ``universe`` and
+    ``metrics_fingerprint`` are missing only from lines written before the split,
+    which ``registry.validate`` allows for synthetic cards alone.
+    """
+
     trial_id: TrialId
     recorded_at: UtcDatetime
     hypothesis: HypothesisId
@@ -316,7 +327,13 @@ class TrialRecord(Strict):
     output_fingerprint: FingerprintText
     metrics: dict[str, float]
     vault_approval: DecisionId | None = None
+    universe: Universe | None = None
+    metrics_fingerprint: FingerprintText | None = None
     prev: FingerprintText | None
+
+    @property
+    def sealed(self) -> bool:
+        return self.metrics_fingerprint is not None
 
     @model_validator(mode="after")
     def _consistent(self) -> Self:
@@ -329,6 +346,12 @@ class TrialRecord(Strict):
             raise ValueError("config does not match the manifest's config fingerprint")
         if (self.segment is Segment.VAULT) != (self.vault_approval is not None):
             raise ValueError("vault trials, and only vault trials, cite the owner's approval")
+        if self.sealed and (self.metrics or self.universe is None):
+            raise ValueError(
+                "a sealed trial names its universe and keeps its metrics in the private ledger"
+            )
+        if self.universe not in {None, Universe.SYNTHETIC} and not self.sealed:
+            raise ValueError("a trial on real data is sealed: its metrics stay private")
         return self
 
 
@@ -454,3 +477,18 @@ class Source(Strict):
         if self.access is Access.SNAPSHOT and self.redownloadable:
             raise ValueError("a snapshot source cannot be downloaded again")
         return self
+
+    @property
+    def synthetic(self) -> bool:
+        return self.url.startswith(SYNTHETIC_URL)
+
+
+def reads_real_data(card: HypothesisCard, sources: Mapping[str, Source]) -> bool:
+    """Whether a run for ``card`` may read anything but synthetic data (decision 0028 item 1).
+
+    A card outside the synthetic universe does, and so does a synthetic card that
+    lists a source not served synthetically. An unknown source counts as real.
+    """
+    if card.scope.universe is not Universe.SYNTHETIC:
+        return True
+    return any(s not in sources or not sources[s].synthetic for s in card.data)

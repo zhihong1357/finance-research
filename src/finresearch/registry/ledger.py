@@ -5,6 +5,9 @@ carries ``prev``: the fingerprint of the line before it (``null`` on the first
 line). Editing, reordering or deleting any earlier line breaks the chain, and
 ``read_chain`` refuses the file. Rewriting the whole chain consistently is
 caught separately, by comparing with git history (``registry.appendonly``).
+
+A sealed trial's line holds fingerprints only; its metrics and report are in
+the private half of the ledger (``registry.private``).
 """
 
 import json
@@ -76,6 +79,47 @@ def _append(path: Path, record: dict[str, Any]) -> None:
         fh.write(line + _NEWLINE)
 
 
+def next_trial(
+    path: Path,
+    *,
+    hypothesis: str,
+    segment: Segment,
+    manifest: RunManifest,
+    config: dict[str, Any],
+    metrics: dict[str, float],
+    output_fingerprint: Fingerprint,
+    recorded_at: datetime,
+    vault_approval: str | None = None,
+    universe: Universe | None = None,
+    metrics_fingerprint: Fingerprint | None = None,
+) -> TrialRecord:
+    """The trial that would be appended to ``path`` now, validated but not written."""
+    existing = read_chain(path)
+    return TrialRecord(
+        trial_id=f"T-{len(existing) + 1:06d}",
+        recorded_at=ensure_utc(recorded_at),
+        hypothesis=hypothesis,
+        segment=segment,
+        manifest=manifest.to_dict(),
+        config=config,
+        result_fingerprint=str(manifest.fingerprint),
+        output_fingerprint=str(output_fingerprint),
+        metrics=metrics,
+        vault_approval=vault_approval,
+        universe=universe,
+        metrics_fingerprint=None if metrics_fingerprint is None else str(metrics_fingerprint),
+        prev=_head(existing),
+    )
+
+
+def append_recorded(path: Path, record: TrialRecord) -> None:
+    """Append ``record``, built earlier by ``next_trial``, if it still follows the last line."""
+    existing = read_chain(path)
+    if record.trial_id != f"T-{len(existing) + 1:06d}" or record.prev != _head(existing):
+        raise ChainError(f"{path}: {record.trial_id} no longer follows the last line")
+    _append(path, record.model_dump(mode="json"))
+
+
 def append_trial(
     path: Path,
     *,
@@ -87,23 +131,22 @@ def append_trial(
     output_fingerprint: Fingerprint,
     recorded_at: datetime,
     vault_approval: str | None = None,
+    universe: Universe | None = None,
 ) -> TrialRecord:
-    """Validate and append one trial; returns the record as written."""
-    existing = read_chain(path)
-    record = TrialRecord(
-        trial_id=f"T-{len(existing) + 1:06d}",
-        recorded_at=ensure_utc(recorded_at),
+    """Validate and append one trial whose metrics are public; returns the record as written."""
+    record = next_trial(
+        path,
         hypothesis=hypothesis,
         segment=segment,
-        manifest=manifest.to_dict(),
+        manifest=manifest,
         config=config,
-        result_fingerprint=str(manifest.fingerprint),
-        output_fingerprint=str(output_fingerprint),
         metrics=metrics,
+        output_fingerprint=output_fingerprint,
+        recorded_at=recorded_at,
         vault_approval=vault_approval,
-        prev=_head(existing),
+        universe=universe,
     )
-    _append(path, record.model_dump(mode="json"))
+    append_recorded(path, record)
     return record
 
 

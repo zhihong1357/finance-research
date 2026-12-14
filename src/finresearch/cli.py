@@ -2,7 +2,11 @@
 
 ``finresearch registry check | check-append-only | check-commits | plan-fingerprint``
 ``finresearch run``        run a study for a hypothesis; ``--record`` enters it in the ledger
+    (a run that may read real data always records itself, sealed, and shows no metrics)
 ``finresearch reproduce``  rerun recorded trials from a blank state and compare fingerprints
+``finresearch ledger check | restore | show``  the private half of the trial ledger
+    (decision 0028 item 19): compare it with the public half, append public lines a
+    stopped run left behind, or show one trial's metrics (never inside GitHub Actions)
 ``finresearch storage selftest``  write to the remote store, read back, compare, time it
 ``finresearch collect plan | run``  scheduled collection, one job per source
 ``finresearch monitor``  data freshness, outage issues, keeping schedules alive
@@ -60,7 +64,9 @@ from finresearch.github import GitHub, GitHubError
 from finresearch.registry.appendonly import check_append_only, check_commits
 from finresearch.registry.ledger import read_chain
 from finresearch.registry.models import Boundaries, Refusal, Segment, Universe, plan_fingerprint
-from finresearch.registry.validate import BOUNDARIES, REFUSALS, check, load
+from finresearch.registry.private import PrivateLedger, PrivateLedgerError, restore
+from finresearch.registry.private import check as check_private
+from finresearch.registry.validate import BOUNDARIES, REFUSALS, TRIALS, check, load
 from finresearch.runner import RunError, execute, record, reproduce
 from finresearch.sources.base import SourceError
 
@@ -104,12 +110,27 @@ def _parser() -> argparse.ArgumentParser:
     r.add_argument("--root", type=Path, default=Path(), help="repository root")
     r.add_argument("--work", type=Path, help="data directory (default: a fresh temporary one)")
     r.add_argument("--now", type=parse_utc, help="the present for clocks (default: now)")
+    r.add_argument(
+        "--reproduce",
+        metavar="TRIAL",
+        help="rerun this sealed trial at its own commit, without recording it (used by reproduce)",
+    )
 
     p = sub.add_parser("reproduce", help="rerun recorded trials and compare fingerprints")
     which = p.add_mutually_exclusive_group(required=True)
     which.add_argument("--trial", help="one trial, e.g. T-000001")
     which.add_argument("--synthetic", action="store_true", help="every trial on synthetic data")
     p.add_argument("--root", type=Path, default=Path())
+
+    le = sub.add_parser("ledger", help="the private half of the trial ledger").add_subparsers(
+        dest="cmd", required=True
+    )
+    lc = le.add_parser("check", help="compare the private records with the public ledger")
+    lc.add_argument("--root", type=Path, default=Path())
+    lr = le.add_parser("restore", help="append public lines that only the private ledger has")
+    lr.add_argument("--root", type=Path, default=Path())
+    ls = le.add_parser("show", help="print one trial's metrics; refused inside GitHub Actions")
+    ls.add_argument("trial", help="a trial id, e.g. T-000002")
 
     st = sub.add_parser("storage", help="the remote store").add_subparsers(
         dest="cmd", required=True
@@ -423,6 +444,13 @@ def _selftest(args: argparse.Namespace) -> int:
     return 0 if report.ok else 1
 
 
+def _private_ledger() -> PrivateLedger:
+    cfg = load_toml("storage")
+    hub = cfg["hub"]
+    remote = HubRemote.from_environment(hub)
+    return PrivateLedger(remote, Limits.from_config(hub), str(cfg["ledger"]["prefix"]))
+
+
 def _run(args: argparse.Namespace) -> int:
     recorded_at = datetime.now(UTC)
     now: datetime = args.now or recorded_at
@@ -437,6 +465,8 @@ def _run(args: argparse.Namespace) -> int:
                 work=work,
                 now=now,
                 recorded_at=recorded_at,
+                private=_private_ledger,
+                reproducing=args.reproduce,
             )
         except AccessRefusedError as exc:
             last = Refusal.model_validate(read_chain(args.root / REFUSALS)[-1])
@@ -445,16 +475,56 @@ def _run(args: argparse.Namespace) -> int:
             return EXIT_REFUSED
     if args.json_out:
         args.json_out.write_text(json.dumps(out.summary(), sort_keys=True, indent=2) + "\n")
+    if out.sealed:
+        # Logs of a public repository are public: a run on real data shows fingerprints only.
+        _print_fingerprints(out.manifest.fingerprint, out.output_fingerprint)
+        print(f"metrics fingerprint: {out.metrics_fingerprint}")
+        if out.trial is None:
+            print(f"reran {args.reproduce}; nothing recorded")
+            return 0
+        print(f"recorded {out.trial.trial_id} at {format_utc(out.trial.recorded_at)}, sealed")
+        print(f"private record: {out.private_path}; public line: {TRIALS} (commit it)")
+        return 0
     for name, value in out.metrics.items():
         print(f"{name}: {value:.6g}")
-    print(f"result fingerprint: {out.manifest.fingerprint}")
-    print(f"output fingerprint: {out.output_fingerprint}")
+    _print_fingerprints(out.manifest.fingerprint, out.output_fingerprint)
     if not out.manifest.reproducible:
         print("note: uncommitted changes, so this run cannot be recorded")
     if args.record:
         trial, path = record(args.root, out, recorded_at)
         print(f"recorded {trial.trial_id} at {format_utc(trial.recorded_at)}; report: {path}")
     return 0
+
+
+def _print_fingerprints(result: object, output: object) -> None:
+    print(f"result fingerprint: {result}")
+    print(f"output fingerprint: {output}")
+
+
+def _ledger(args: argparse.Namespace) -> int:
+    """Logs carry trial ids and verdicts only, except ``show``, which never runs in Actions."""
+    if args.cmd == "show" and os.environ.get("GITHUB_ACTIONS"):
+        print("error: `ledger show` prints results, and logs of a public repository are public")
+        return 1
+    try:
+        ledger = _private_ledger()
+        if args.cmd == "show":
+            entry = ledger.fetch(args.trial)
+            for name, value in entry.metrics.items():
+                print(f"{name}: {value:.6g}")
+            print(entry.report)
+            return 0
+        if args.cmd == "restore":
+            added = restore(args.root, ledger)
+            print(f"appended {', '.join(added)} to {TRIALS}" if added else "nothing to restore")
+            return 0
+        reg, problems = load(args.root)
+        if problems:
+            return _report(problems, "")
+        return _report(check_private(reg.trials, ledger), "private ledger: ok")
+    except (StoreError, PrivateLedgerError) as exc:
+        print(f"error: {exc}")
+        return 1
 
 
 def _reproduce(args: argparse.Namespace) -> int:
@@ -689,6 +759,8 @@ def main(argv: list[str] | None = None) -> int:
             return _run(args)
         if args.area == "reproduce":
             return _reproduce(args)
+        if args.area == "ledger":
+            return _ledger(args)
         if args.area == "storage":
             return _selftest(args)
         if args.area == "collect":
