@@ -17,19 +17,11 @@ from finresearch.data.pit import (
     issue_vault_token,
 )
 from finresearch.data.table import PitTable, Snapshot
-from finresearch.registry.ledger import append_owner_decision, append_trial
+from finresearch.registry.ledger import append_owner_decision
 from finresearch.registry.models import DecisionKind, HypothesisCard, Segment
 from finresearch.registry.validate import OWNER_DECISIONS, TRIALS, check
 from tests.data.conftest import make_table
-from tests.registry.conftest import (
-    CARD,
-    CONFIG,
-    OUTPUT,
-    manifest,
-    registered,
-    write_registry,
-    write_report,
-)
+from tests.registry.conftest import CARD, append_sealed, registered, write_registry
 
 NOW = utc(2028, 9, 1)
 TOKEN = VaultToken("D-0001", "H-0001")
@@ -180,17 +172,12 @@ def test_clocks_agree_with_the_ledger_rules(tmp_path: Path) -> None:
         (Segment.EXPLORATION, utc(2026, 11, 14)),
         (Segment.CONFIRMATION, utc(2028, 3, 1)),
     ):
-        trial = append_trial(
+        append_sealed(
             root / TRIALS,
-            hypothesis="H-0001",
             segment=segment,
-            manifest=manifest(clock_limit=clock_for(card, segment, NOW).limit),
-            config=CONFIG,
-            output_fingerprint=OUTPUT,
-            metrics={"t": 1.0},
             recorded_at=at,
+            clock_limit=clock_for(card, segment, NOW).limit,
         )
-        write_report(root, trial)
     assert check(root) == []
 
 

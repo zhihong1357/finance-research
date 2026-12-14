@@ -26,7 +26,9 @@ from finresearch.registry.models import (
     Source,
     Status,
     TrialRecord,
+    Universe,
     plan_fingerprint,
+    reads_real_data,
 )
 from finresearch.report.standard import ReportError, body_fingerprint, parse
 
@@ -164,6 +166,16 @@ def _check_trial(
     if c is None:
         return [f"{where}: unknown hypothesis {t.hypothesis}"]
     card, problems = c.card, list[str]()
+    if t.universe is None and card.scope.universe is not Universe.SYNTHETIC:
+        problems.append(f"{where}: the line does not name its universe ({card.scope.universe})")
+    elif t.universe is not None and t.universe != card.scope.universe:
+        problems.append(
+            f"{where}: universe {t.universe} is not {t.hypothesis}'s ({card.scope.universe})"
+        )
+    if reads_real_data(card, reg.sources) and not t.sealed:
+        problems.append(
+            f"{where}: {t.hypothesis} reads real data, so its metrics belong in the private ledger"
+        )
     registered = card.registered_at
     clock = RunManifest.from_dict(t.manifest).clock_limit
     bounds = {
@@ -221,8 +233,39 @@ def _check_trials(reg: Registry) -> list[str]:
     return problems
 
 
+def report_problems(rel: str, text: str, t: TrialRecord) -> list[str]:
+    """Whether a standard report is ``t``'s, with its body as the ledger fingerprinted it."""
+    try:
+        header, body = parse(text)
+    except ReportError as exc:
+        return [f"{rel}: {exc}"]
+    problems: list[str] = []
+    expected = (
+        t.trial_id,
+        t.hypothesis,
+        str(t.segment),
+        t.result_fingerprint,
+        t.output_fingerprint,
+    )
+    found = (
+        header.trial_id,
+        header.hypothesis,
+        header.segment,
+        header.result_fingerprint,
+        header.output_fingerprint,
+    )
+    if found != expected:
+        problems.append(f"{rel}: header does not match the ledger entry")
+    if str(body_fingerprint(body)) != t.output_fingerprint:
+        problems.append(f"{rel}: body does not match the output fingerprint (was it edited?)")
+    return problems
+
+
 def _check_reports(root: Path, reg: Registry) -> list[str]:
-    """Every trial has its standard report, every report has its trial, and they agree."""
+    """Every public trial has its report here, every report has its trial, and they agree.
+
+    A sealed trial's report is in the private ledger (``registry.private``), never here.
+    """
     problems: list[str] = []
     trials = {t.trial_id: t for t in reg.trials}
     files = {p.stem: p for p in sorted((root / REPORTS).glob("*.md")) if TRIAL_ID.fullmatch(p.stem)}
@@ -231,32 +274,14 @@ def _check_reports(root: Path, reg: Registry) -> list[str]:
     )
     for tid, t in trials.items():
         rel = REPORTS / f"{tid}.md"
+        if t.sealed:
+            if tid in files:
+                problems.append(f"{rel}: {tid} is sealed; its report belongs in the private ledger")
+            continue
         if tid not in files:
             problems.append(f"{rel}: missing (every trial has a standard report)")
             continue
-        try:
-            header, body = parse(files[tid].read_text(encoding="utf-8"))
-        except ReportError as exc:
-            problems.append(f"{rel}: {exc}")
-            continue
-        expected = (
-            t.trial_id,
-            t.hypothesis,
-            str(t.segment),
-            t.result_fingerprint,
-            t.output_fingerprint,
-        )
-        found = (
-            header.trial_id,
-            header.hypothesis,
-            header.segment,
-            header.result_fingerprint,
-            header.output_fingerprint,
-        )
-        if found != expected:
-            problems.append(f"{rel}: header does not match the ledger entry")
-        if str(body_fingerprint(body)) != t.output_fingerprint:
-            problems.append(f"{rel}: body does not match the output fingerprint (was it edited?)")
+        problems.extend(report_problems(str(rel), files[tid].read_text(encoding="utf-8"), t))
     return problems
 
 

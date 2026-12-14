@@ -79,6 +79,8 @@ STUDY_FORBIDDEN = (
     "builtins",
     "gc",
     "ctypes",
+    "logging",  # a study's only output is its result: nothing is shown before the run is
+    "warnings",  # recorded (decision 0028 item 1)
 )
 STUDY_ALLOWED = ("finresearch.data.pit",)
 # what a study or signal may take from the door's module: types and the date helpers
@@ -94,6 +96,9 @@ DOOR_NAMES = {
 }
 DOOR_BUILDERS = {"PointInTime", "Clock"}  # a door is handed over, never built
 STUDY_FORBIDDEN_CALLS = {
+    "print",  # nothing is shown before the run is recorded (decision 0028 item 1)
+    "input",
+    "breakpoint",
     "open",
     "exec",
     "eval",
@@ -269,6 +274,10 @@ def test_the_study_checker_catches_bypasses() -> None:
     assert study_violations("import pathlib") == ["pathlib"]
     assert study_violations("data = open('x').read()") == ["open()"]
     assert study_violations("import osmosis") == []
+    # a result shown before the run is recorded (decision 0028 item 1)
+    assert study_violations("print(t_stat)") == ["print()"]
+    assert study_violations("import logging") == ["logging"]
+    assert study_violations("from warnings import warn") == ["warnings", "warnings.warn"]
 
 
 def test_the_study_checker_catches_a_door_built_by_hand() -> None:

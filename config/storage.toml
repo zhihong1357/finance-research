@@ -18,6 +18,11 @@ jitter = 0.5
 rate_limit_retries = 8
 rate_limit_wait_seconds = 600
 
+[ledger]
+# 试验账本的私有部分（决策 0028 第 19 条）：读真实数据的试验，指标和标准报告存在这里，每条试验一个文件，
+# 只增不改。公开仓库的 registry/trials.jsonl 只存编号和指纹
+prefix = "ledger/trials"
+
 [selftest]
 prefix = "_selftest"            # 自检只写在这个文件夹下，结束后删除
 sizes_bytes = [1024, 1048576, 33554432]   # 1 KB、1 MB、32 MB

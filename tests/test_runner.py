@@ -8,13 +8,15 @@ import json
 import shutil
 import subprocess
 from collections.abc import Mapping
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from finresearch import cli, runner
 from finresearch.cli import main
+from finresearch.core.fingerprint import digest_value
 from finresearch.core.time import utc
 from finresearch.data.pit import (
     LookaheadError,
@@ -22,9 +24,13 @@ from finresearch.data.pit import (
     PointInTime,
     VaultSealedError,
 )
+from finresearch.data.store import DirectoryRemote, Limits, StoreError
+from finresearch.data.table import PitTable
 from finresearch.registry.appendonly import check_append_only, check_commits
 from finresearch.registry.ledger import read_chain
 from finresearch.registry.models import RefusalKind, Segment, TrialRecord
+from finresearch.registry.private import PrivateLedger, restore
+from finresearch.registry.private import check as check_private
 from finresearch.registry.validate import REFUSALS, REPORTS, TRIALS, check
 from finresearch.report.standard import parse
 from finresearch.runner import RunError, RunOutput, execute, record, reproduce
@@ -268,3 +274,299 @@ def test_the_run_command_writes_a_summary(repo: Path, tmp_path: Path) -> None:
     summary = json.loads(out.read_bytes())
     assert summary["result_fingerprint"] == str(_run(repo, tmp_path).manifest.fingerprint)
     assert main([*args, "--study", "nope"]) == 1
+
+
+# ---------------------------------------------------------------- real data (decision 0028)
+#
+# The thin slice made to count as real data: its source entry points at a non-synthetic
+# URL, so the run treats it as it would any real source. The adapter still generates the
+# data, so these tests stay offline; a local directory stands in for the private dataset.
+
+LIMITS = Limits(
+    max_files_per_commit=50, max_entries_per_folder=9000, retries=0, retry_wait_seconds=0
+)
+PREFIX = "ledger/trials"
+SOURCE_ENTRY = "registry/sources/synthetic.thin_slice.toml"
+
+
+@pytest.fixture
+def real(repo: Path, tmp_path: Path) -> tuple[Path, PrivateLedger]:
+    entry = repo / SOURCE_ENTRY
+    text = entry.read_text(encoding="utf-8").replace("synthetic://thin-slice", "https://x.invalid")
+    entry.write_text(text, encoding="utf-8")
+    _commit(repo, "serve the thin slice as if it were real data")
+    return repo, PrivateLedger(DirectoryRemote(tmp_path / "private"), LIMITS, PREFIX)
+
+
+def _real_run(
+    real: tuple[Path, PrivateLedger],
+    tmp: Path,
+    segment: Segment = Segment.EXPLORATION,
+    reproducing: str | None = None,
+    recorded_at: datetime = NOW,
+) -> RunOutput:
+    root, ledger = real
+    work = tmp / f"work-{len(list(tmp.glob('work-*')))}"
+    return execute(
+        root,
+        "thin_slice",
+        "H-0001",
+        segment,
+        work=work,
+        now=NOW,
+        recorded_at=recorded_at,
+        private=lambda: ledger,
+        reproducing=reproducing,
+    )
+
+
+def _no_compute(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Fail the test if the run fetches or computes anything."""
+    calls: list[str] = []
+
+    def build(*_: object) -> list[PitTable]:
+        calls.append("build_tables")
+        raise AssertionError("data was read")
+
+    monkeypatch.setattr(runner, "build_tables", build)
+    return calls
+
+
+def test_a_run_on_real_data_records_itself_before_it_returns(
+    real: tuple[Path, PrivateLedger], tmp_path: Path
+) -> None:
+    root, ledger = real
+    out = _real_run(real, tmp_path)
+    assert out.sealed
+    assert (out.metrics, out.body) == ({}, "")  # nothing to print
+    assert out.trial is not None
+    assert out.trial.trial_id == "T-000001"
+    assert out.private_path == f"{PREFIX}/T-000001.json"
+    assert "metrics" not in out.summary()
+    (line,) = read_chain(root / TRIALS)
+    assert line["metrics"] == {}
+    assert line["universe"] == "synthetic"
+    assert line["metrics_fingerprint"] == str(out.metrics_fingerprint)
+    entry = ledger.fetch("T-000001")
+    assert entry.trial == out.trial
+    assert entry.metrics["pairs"] == 141  # the same numbers as on synthetic data, kept privately
+    assert str(digest_value(entry.metrics)) == line["metrics_fingerprint"]
+    assert not (root / REPORTS).exists()  # the report is private too
+    assert check(root) == []
+    assert check_private([TrialRecord.model_validate(line)], ledger) == []
+    with pytest.raises(RunError, match="records itself"):
+        record(root, out, NOW)
+
+
+def test_a_failing_study_shows_no_message_on_real_data(
+    real: tuple[Path, PrivateLedger], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, ledger = real
+
+    def leak(pit: PointInTime, config: Mapping[str, Any]) -> StudyResult:
+        pairs = thin_slice(pit, config).metrics["pairs"]
+        raise ValueError(f"pairs = {pairs}")  # a result smuggled out in an error message
+
+    _swap_study(monkeypatch, leak)
+    with pytest.raises(RunError, match=r"failed on real data \(ValueError\)") as info:
+        _real_run(real, tmp_path)
+    assert "141" not in str(info.value)
+    assert info.value.__cause__ is None
+    assert info.value.__suppress_context__
+    assert ledger.ids() == []
+    assert not (root / TRIALS).exists()
+
+
+def test_a_dirty_tree_is_refused_before_any_data_is_read(
+    real: tuple[Path, PrivateLedger], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, ledger = real
+    calls = _no_compute(monkeypatch)
+    (root / "notes.txt").write_text("an edit to the study, not yet committed", encoding="utf-8")
+    with pytest.raises(RunError, match="uncommitted changes"):
+        _real_run(real, tmp_path)
+    assert calls == []
+    assert ledger.ids() == []
+    assert not (root / TRIALS).exists()
+
+
+def test_a_run_on_real_data_needs_the_private_ledger(
+    real: tuple[Path, PrivateLedger], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, _ = real
+    calls = _no_compute(monkeypatch)
+    with pytest.raises(RunError, match="needs the private ledger"):
+        execute(
+            root,
+            "thin_slice",
+            "H-0001",
+            Segment.EXPLORATION,
+            work=tmp_path,
+            now=NOW,
+            recorded_at=NOW,
+        )
+
+    def unavailable() -> PrivateLedger:
+        raise StoreError("set HF_TOKEN (a GitHub Secret) and HF_DATASET (a GitHub Variable)")
+
+    with pytest.raises(RunError, match="private ledger is not available"):
+        execute(
+            root,
+            "thin_slice",
+            "H-0001",
+            Segment.EXPLORATION,
+            work=tmp_path,
+            now=NOW,
+            recorded_at=NOW,
+            private=unavailable,
+        )
+    assert calls == []
+
+
+def test_a_hidden_run_stops_every_new_run(
+    real: tuple[Path, PrivateLedger], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, ledger = real
+    _real_run(real, tmp_path)
+    (root / TRIALS).unlink()  # the result was seen; the public line is thrown away
+    calls = _no_compute(monkeypatch)
+    with pytest.raises(RunError, match="the private ledger has T-000001"):
+        _real_run(real, tmp_path)
+    assert calls == []
+    assert restore(root, ledger) == ["T-000001"]
+    assert check(root) == []
+
+
+def test_a_run_that_loses_the_race_for_its_id_shows_nothing(
+    real: tuple[Path, PrivateLedger], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, ledger = real
+    other = tmp_path / "other"
+    shutil.copytree(root, other)  # a second checkout, running at the same time
+
+    raced: list[bool] = []
+
+    def compute_while_the_other_records(pit: PointInTime, config: Mapping[str, Any]) -> StudyResult:
+        if not raced:  # the other checkout takes T-000001 while this one computes
+            raced.append(True)
+            _real_run((other, ledger), tmp_path, recorded_at=NOW + timedelta(seconds=1))
+        return thin_slice(pit, config)
+
+    _swap_study(monkeypatch, compute_while_the_other_records)
+    with pytest.raises(RunError, match="T-000001 is already in the private ledger"):
+        _real_run(real, tmp_path)
+    assert not (root / TRIALS).exists()
+    assert ledger.ids() == ["T-000001"]
+
+
+def test_the_command_line_prints_no_metrics_on_real_data(
+    real: tuple[Path, PrivateLedger],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root, ledger = real
+    monkeypatch.setattr(cli, "_private_ledger", lambda: ledger)
+    out = tmp_path / "run.json"
+    args = ["run", "--study", "thin_slice", "--hypothesis", "H-0001", "--segment", "exploration"]
+    assert main([*args, "--root", str(root), "--json-out", str(out)]) == 0
+    printed = capsys.readouterr().out
+    assert "recorded T-000001" in printed
+    assert f"private record: {PREFIX}/T-000001.json" in printed
+    for name in ledger.fetch("T-000001").metrics:
+        assert f"{name}:" not in printed
+    assert "metrics" not in json.loads(out.read_bytes())
+
+
+def test_ledger_show_refuses_inside_github_actions(
+    real: tuple[Path, PrivateLedger],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root, ledger = real
+    _real_run(real, tmp_path)
+    monkeypatch.setattr(cli, "_private_ledger", lambda: ledger)
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    assert main(["ledger", "show", "T-000001"]) == 1
+    assert "pairs:" not in capsys.readouterr().out
+    monkeypatch.delenv("GITHUB_ACTIONS")
+    assert main(["ledger", "show", "T-000001"]) == 0
+    assert "pairs: 141" in capsys.readouterr().out
+    assert main(["ledger", "check", "--root", str(root)]) == 0
+    assert "private ledger: ok" in capsys.readouterr().out
+
+
+def test_ledger_check_and_restore_on_the_command_line(
+    real: tuple[Path, PrivateLedger],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root, ledger = real
+    _real_run(real, tmp_path)
+    (root / TRIALS).unlink()
+    monkeypatch.setattr(cli, "_private_ledger", lambda: ledger)
+    assert main(["ledger", "check", "--root", str(root)]) == 1
+    assert "T-000001: in the private ledger but not in" in capsys.readouterr().out
+    assert main(["ledger", "restore", "--root", str(root)]) == 0
+    assert main(["ledger", "check", "--root", str(root)]) == 0
+
+
+# ---------------------------------------------------------------- reproducing a sealed trial
+
+
+@pytest.fixture
+def sealed(
+    real: tuple[Path, PrivateLedger], tmp_path: Path
+) -> tuple[Path, PrivateLedger, TrialRecord]:
+    root, ledger = real
+    trial = _real_run(real, tmp_path).trial
+    assert trial is not None
+    _commit(root, "record T-000001")
+    return root, ledger, trial
+
+
+def test_a_sealed_trial_reproduces_without_being_recorded_again(
+    sealed: tuple[Path, PrivateLedger, TrialRecord], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, ledger, trial = sealed
+    monkeypatch.setattr(cli, "_private_ledger", lambda: ledger)
+    before = (root / TRIALS).read_bytes()
+    assert reproduce(root, trial, _in_process) == []
+    assert (root / TRIALS).read_bytes() == before
+    assert ledger.ids() == ["T-000001"]
+    forged = trial.model_copy(update={"metrics_fingerprint": "sha256:" + "0" * 64})
+    assert reproduce(root, forged, _in_process) == [
+        "T-000001: metrics_fingerprint differs on rerun"
+    ]
+
+
+def test_reproducing_is_no_way_to_rerun_something_else(
+    sealed: tuple[Path, PrivateLedger, TrialRecord], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, ledger, trial = sealed
+    calls = _no_compute(monkeypatch)
+    with pytest.raises(RunError, match="T-000009: no private record"):
+        _real_run((root, ledger), tmp_path, reproducing="T-000009")
+    # the next commit, which records T-000001, may change the code as well: refused
+    with pytest.raises(RunError, match="check that commit out first"):
+        _real_run((root, ledger), tmp_path, reproducing=trial.trial_id)
+    _git(root, "checkout", "-q", trial.manifest["code"]["commit"])
+    with pytest.raises(RunError, match="not a run of thin_slice for H-0001 on confirmation"):
+        _real_run((root, ledger), tmp_path, Segment.CONFIRMATION, reproducing=trial.trial_id)
+    assert calls == []
+
+
+def test_reproducing_is_for_sealed_trials_only(repo: Path, tmp_path: Path) -> None:
+    with pytest.raises(RunError, match="for sealed trials"):
+        execute(
+            repo,
+            "thin_slice",
+            "H-0001",
+            Segment.EXPLORATION,
+            work=tmp_path,
+            now=NOW,
+            recorded_at=NOW,
+            reproducing="T-000001",
+        )

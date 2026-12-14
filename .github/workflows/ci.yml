@@ -54,5 +54,13 @@ jobs:
       - name: 账本引用的代码版本都在历史里
         run: uv run finresearch registry check-commits
 
+      # 读真实数据的试验，指标和报告存在私有数据集（决策 0028 第 19 条），这里取回来核对指纹。
+      # 日志只写试验编号和"一致/不一致"，不写任何数字。取不到令牌就失败。
+      - name: 私有账本与公开账本一致
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_DATASET: ${{ vars.HF_DATASET }}
+        run: uv run finresearch ledger check
+
       - name: 从空白状态重现合成数据上的试验
         run: uv run finresearch reproduce --synthetic

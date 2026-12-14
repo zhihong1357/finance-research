@@ -1,15 +1,19 @@
 from datetime import datetime
 from pathlib import Path
 
-from finresearch.core.fingerprint import canonical_json, digest_bytes
+import pytest
+from pydantic import ValidationError
+
+from finresearch.core.fingerprint import canonical_json, digest_bytes, digest_value
 from finresearch.core.time import utc
 from finresearch.registry.ledger import (
     append_owner_decision,
     append_refusal,
     append_trial,
+    next_trial,
     read_chain,
 )
-from finresearch.registry.models import DecisionKind, RefusalKind, Segment
+from finresearch.registry.models import DecisionKind, RefusalKind, Segment, Universe
 from finresearch.registry.validate import OWNER_DECISIONS, REFUSALS, TRIALS, check
 from tests.registry.conftest import (
     CARD,
@@ -17,6 +21,7 @@ from tests.registry.conftest import (
     END_OF_EXPLORATION,
     OUTPUT,
     SOURCE,
+    append_sealed,
     manifest,
     registered,
     write_registry,
@@ -35,18 +40,14 @@ def _trial(
     hypothesis: str = "H-0001",
     vault_approval: str | None = None,
 ) -> None:
-    trial = append_trial(
+    append_sealed(
         root / TRIALS,
-        hypothesis=hypothesis,
         segment=segment,
-        manifest=manifest(clock_limit=clock),
-        config=CONFIG,
-        output_fingerprint=OUTPUT,
-        metrics={"t": 1.0},
         recorded_at=at,
+        clock_limit=clock,
+        hypothesis=hypothesis,
         vault_approval=vault_approval,
     )
-    write_report(root, trial)
 
 
 def _has(problems: list[str], fragment: str) -> bool:
@@ -206,3 +207,80 @@ def test_refusals_are_checked(root: Path) -> None:
     lines = log.read_bytes().split(b"\n")
     log.write_bytes(lines[1] + b"\n")
     assert any("hash chain broken" in p for p in check(root))
+
+
+# ---------------------------------------------------------------- sealed trials (decision 0028)
+
+
+def _public_metrics(root: Path, universe: Universe | None) -> None:
+    trial = append_trial(
+        root / TRIALS,
+        hypothesis="H-0001",
+        segment=Segment.EXPLORATION,
+        manifest=manifest(),
+        config=CONFIG,
+        output_fingerprint=OUTPUT,
+        metrics={"t": 1.0},
+        recorded_at=utc(2026, 11, 14),
+        universe=universe,
+    )
+    write_report(root, trial)
+
+
+def test_a_public_line_on_real_data_is_refused(root: Path) -> None:
+    with pytest.raises(ValidationError, match="a trial on real data is sealed"):
+        _public_metrics(root, Universe.U1)
+    with pytest.raises(ValidationError, match="keeps its metrics in the private ledger"):
+        next_trial(
+            root / TRIALS,
+            hypothesis="H-0001",
+            segment=Segment.EXPLORATION,
+            manifest=manifest(),
+            config=CONFIG,
+            output_fingerprint=OUTPUT,
+            metrics={"t": 1.0},
+            recorded_at=utc(2026, 11, 14),
+            universe=Universe.U1,
+            metrics_fingerprint=digest_value({"t": 1.0}),
+        )
+    assert not (root / TRIALS).exists()
+
+
+def test_an_old_style_line_on_real_data_is_caught(root: Path) -> None:
+    _public_metrics(
+        root, None
+    )  # no universe, metrics in the open: allowed for synthetic cards only
+    problems = check(root)
+    assert f"{TRIALS}:1: the line does not name its universe (U1)" in problems
+    assert (
+        f"{TRIALS}:1: H-0001 reads real data, so its metrics belong in the private ledger"
+        in problems
+    )
+
+
+def test_the_universe_on_the_line_is_the_cards(root: Path) -> None:
+    append_sealed(
+        root / TRIALS,
+        segment=Segment.EXPLORATION,
+        recorded_at=utc(2026, 11, 14),
+        universe=Universe.U2,
+    )
+    assert check(root) == [f"{TRIALS}:1: universe U2 is not H-0001's (U1)"]
+
+
+def test_a_sealed_trial_has_no_public_report(root: Path) -> None:
+    trial = append_sealed(root / TRIALS, segment=Segment.EXPLORATION, recorded_at=utc(2026, 11, 14))
+    assert check(root) == []
+    write_report(root, trial)
+    assert check(root) == [
+        "reports/T-000001.md: T-000001 is sealed; its report belongs in the private ledger"
+    ]
+
+
+def test_a_synthetic_card_reading_a_real_source_is_sealed(tmp_path: Path) -> None:
+    synthetic = CARD.replace('universe = "U1"', 'universe = "synthetic"')
+    root = write_registry(tmp_path, synthetic)
+    _public_metrics(root, Universe.SYNTHETIC)
+    assert check(root) == [
+        f"{TRIALS}:1: H-0001 reads real data, so its metrics belong in the private ledger"
+    ]
