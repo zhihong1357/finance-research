@@ -127,7 +127,7 @@ def _count(mask: Column) -> int:
 
 
 def _example(table: pa.Table, mask: Column) -> str:
-    rows = table.filter(pc.fill_null(mask, pa.scalar(False))).slice(0, 1).to_pylist()
+    rows = table.filter(mask).slice(0, 1).to_pylist()  # rows where the mask is null are dropped
     return f"{rows[0][SYMBOL]} {ensure_utc(rows[0][EVENT_TIME]):%Y-%m-%d %H:%M}" if rows else ""
 
 
@@ -303,7 +303,7 @@ _TOP = 5
 
 def _top(table: pa.Table, mask: Column) -> tuple[tuple[str, int], ...]:
     """The contracts with the most rows found, and how many."""
-    found = table.filter(pc.fill_null(mask, pa.scalar(False)))
+    found = table.filter(mask)  # rows where the mask is null are dropped
     if found.num_rows == 0:
         return ()
     counts = found.group_by(SYMBOL).aggregate([([], "count_all")])

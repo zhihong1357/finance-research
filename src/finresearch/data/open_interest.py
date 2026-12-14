@@ -118,10 +118,10 @@ def problems(t: PitTable) -> list[str]:
         return []
     found: list[str] = []
     for name in DECIMALS:
-        mask = pc.fill_null(pc.less(table.column(name), _ZERO), pa.scalar(False))
-        count = int(pc.sum(pc.cast(mask, pa.int64())).as_py() or 0)
+        negative = pc.less(table.column(name), _ZERO)  # null where the value is missing
+        count = int(pc.sum(pc.cast(negative, pa.int64())).as_py() or 0)  # sum skips nulls
         if count:
-            first = table.filter(mask).slice(0, 1).to_pylist()[0]
+            first = table.filter(negative).slice(0, 1).to_pylist()[0]  # filter drops nulls
             found.append(
                 f"negative {name}: {count} row(s), first {first['symbol']} {first[EVENT_TIME]}"
             )

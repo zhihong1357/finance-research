@@ -296,8 +296,8 @@ def compare(reference: PitTable, other: PitTable) -> dict[str, int]:
         return pa.table(cols)
 
     joined = side(ref, "r_").join(side(oth, "o_"), keys=EVENT_TIME, join_type="full outer")
-    in_ref = pc.fill_null(joined.column("r_present"), pa.scalar(False))
-    in_oth = pc.fill_null(joined.column("o_present"), pa.scalar(False))
+    in_ref = joined.column("r_present").fill_null(pa.scalar(False))
+    in_oth = joined.column("o_present").fill_null(pa.scalar(False))
     both = joined.filter(pc.and_(in_ref, in_oth))
     counts = {
         "minutes": int(joined.num_rows),

@@ -13,7 +13,7 @@ from finresearch.data import bars, funding, mark, open_interest
 from finresearch.data.fixed import Fixed
 from finresearch.data.partitioned import write_partition
 from finresearch.data.store import DirectoryRemote, push
-from finresearch.data.table import PitTable
+from finresearch.data.table import EVENT_TIME, PitTable
 from tests.test_revised import LIMITS
 
 CFG = load_toml("quality")
@@ -334,6 +334,19 @@ def test_minutes_without_trades_are_left_out_of_the_comparisons() -> None:
     marks = _marks(n=20, close={9: 10500})  # 5% away, but in a minute nobody traded
     found = quality.last_vs_mark(stale, marks, CFG["last_vs_mark"])
     assert (found.count, found.total) == (0, 19)
+
+
+def test_a_row_whose_mask_is_null_is_neither_named_nor_counted_among_the_top() -> None:
+    # a comparison with a missing value is null, not a finding: filtering drops the row
+    table = pa.table(
+        {
+            quality.SYMBOL: ["AUSDT", "BUSDT", "BUSDT"],
+            EVENT_TIME: [START, START, utc(2026, 10, 1, 0, 1)],
+        }
+    )
+    mask = pa.array([None, True, True], pa.bool_())
+    assert quality._example(table, mask) == "BUSDT 2026-10-01 00:00"
+    assert quality._top(table, mask) == (("BUSDT", 2),)
 
 
 def test_comparisons_name_the_contracts_found_most_often() -> None:

@@ -238,7 +238,7 @@ flowchart TB
 
 **溯源。** 接口记下每张被读过的表和它的内容指纹，直接成为运行清单里的数据版本。表的内容指纹只取决于逻辑内容（列按名称排序、行按键和时间排序），与行的顺序、分块方式和文件格式无关。
 
-**不能绕过。** 一项结构测试扫描 `finresearch.data` 之外的全部代码，禁止直接读取数据文件的库（Parquet、CSV、DuckDB、pandas 等），也禁止调用接口内部不带时钟的函数。
+**不能绕过。** 一项结构测试扫描 `finresearch.data` 之外的全部代码，禁止直接读取数据文件的库（Parquet、CSV、DuckDB、pandas 等），也禁止调用接口内部不带时钟的函数。numpy 在哪里都可以用来计算，但它读文件的函数（`load`、`loadtxt`、`genfromtxt`、`fromfile`、`memmap` 等）同样被禁止（Phase 3.1b）。
 
 **大表按窗口读。** U1 的 1 分钟数据有十几亿行，装不进内存。这类表按月分区存放（`src/finresearch/data/partitioned.py`）。研究代码用 `pit.window(name, start, t)` 取"事件时间从 start 起、在时刻 t 能知道的内容"，可以再限定品种（`where`）和列（`columns`）。接口只读与窗口重叠的那几个月，按 Parquet 行组的统计跳过其余品种；本地没有的分区先从远程存储拉下来。溯源按分区记：运行清单里写的是读过的每个分区的内容指纹，而不是整张表的指纹。`as_of` 是从头开始的窗口，小表照常在内存里查询。
 
@@ -266,6 +266,12 @@ pyarrow 没有完整的类型标注，所有直接调用它的代码集中在 `s
 | 时钟上限 | 这次运行最远能看到的时刻 |
 
 这些字段、且只有这些字段合成结果指纹。同一个结果指纹再跑一次，必须得到逐位相同的输出，这一点由持续集成检查（Phase 1.6）。工作区有未提交改动时，运行清单标记为"不可重算"，这样的运行不能写入试验账本。
+
+**随机数的规则**（`src/finresearch/stats/streams.py`，Phase 3.1b）：
+
+- 一次运行的全部随机数都从清单里的那一个种子派生。每个用到随机数的地方按名字取一条随机流（例如"第 3 个假说族""自助法"）：同一个种子和名字永远给出逐位相同的数，与别的随机流先取后取、在哪个进程里取都无关。所以把一次运行拆到多个进程，或者新加一处用随机数的地方，已有的数都不会变。
+- 名字先算成一个 128 位的键，放在种子前面交给 numpy 的 `SeedSequence`（[numpy 的并行随机流指南](https://numpy.org/doc/stable/reference/random/parallel.html)建议把变化的编号放在种子前面）。生成器固定写明用 PCG64DXSM，不用 `default_rng`：numpy 计划把 `default_rng` 的默认生成器从 PCG64 换成 PCG64DXSM（[说明](https://numpy.org/doc/stable/reference/random/upgrading-pcg64.html)），默认值一换，记录过的结果就重现不了。
+- numpy 只保证同一个版本、同一台机器上的随机流相同（[兼容性说明](https://numpy.org/doc/stable/reference/random/compatibility.html)）。版本由依赖锁定文件固定，锁定文件本来就计入环境指纹；另有一条已知答案测试，升级 numpy 后随机流一旦变化就失败，提醒此前记录的结果不能在新版本上重现。
 
 **指纹的规则**（`src/finresearch/core/fingerprint.py`）：
 
