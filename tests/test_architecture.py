@@ -1,7 +1,9 @@
 """Structural rules that keep research code behind the point-in-time door.
 
 Outside ``finresearch.data``, code may not read files of data directly, and may
-not call the unclocked internals that ``PointInTime`` wraps.
+not call the unclocked internals that ``PointInTime`` wraps. numpy computes
+anywhere, but its file readers (``load``, ``loadtxt``, ``memmap``...) are held to
+the same rule as pyarrow's.
 
 Studies (``finresearch.studies``) and signals (``finresearch.signals``) are held
 to more: one gets a door and its configuration, nothing else. It may not import
@@ -20,12 +22,27 @@ evade it; review still reads every study.
 """
 
 import ast
+import importlib
 from pathlib import Path
 
 import pytest
 
 SRC = Path(__file__).resolve().parents[1] / "src" / "finresearch"
 DATA_PACKAGE = SRC / "data"
+NUMPY_READERS = (  # what reads a file in numpy 2.5; prefixes, so numpy.load covers numpy.loadtxt
+    "numpy.load",
+    "numpy.genfromtxt",
+    "numpy.fromfile",
+    "numpy.fromregex",
+    "numpy.memmap",
+    "numpy.lib.npyio",
+    "numpy.lib._npyio_impl",
+    "numpy.lib.format",
+    "numpy.lib._format_impl",
+    "numpy.lib._datasource",
+    "numpy.rec.fromfile",
+    "numpy.ma.mrecords",
+)
 FORBIDDEN_MODULES = (
     "pyarrow.parquet",
     "pyarrow.dataset",
@@ -37,6 +54,7 @@ FORBIDDEN_MODULES = (
     "pandas",
     "polars",
     "python_calamine",
+    *NUMPY_READERS,
 )
 STUDIES_PACKAGE = SRC / "studies"
 SIGNALS_PACKAGE = SRC / "signals"  # held to the same rules (Phase 4.1)
@@ -96,10 +114,20 @@ FORBIDDEN_NAMES = {
 }
 
 
+def _dotted(node: ast.expr, aliases: dict[str, str]) -> str | None:
+    """The full name an attribute chain reaches: ``np.lib.format`` is ``numpy.lib.format``."""
+    if isinstance(node, ast.Name):
+        return aliases.get(node.id)
+    if isinstance(node, ast.Attribute):
+        base = _dotted(node.value, aliases)
+        return f"{base}.{node.attr}" if base else None
+    return None
+
+
 def violations(source: str) -> list[str]:
     tree = ast.parse(source)
     found: list[str] = []
-    aliases: dict[str, str] = {}  # local name -> module, e.g. "pa" -> "pyarrow"
+    aliases: dict[str, str] = {}  # local name -> what it names, e.g. "pa" -> "pyarrow"
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for a in node.names:
@@ -111,19 +139,20 @@ def violations(source: str) -> list[str]:
         elif isinstance(node, ast.ImportFrom) and node.module:
             for a in node.names:
                 full = f"{node.module}.{a.name}"
+                aliases[a.asname or a.name] = full
                 if node.module.startswith(FORBIDDEN_MODULES):
                     found.append(node.module)
                 elif full.startswith(FORBIDDEN_MODULES) or (node.module, a.name) in FORBIDDEN_NAMES:
                     found.append(full)
-    for node in ast.walk(tree):  # attribute access such as pa.parquet.read_table
-        if (
-            isinstance(node, ast.Attribute)
-            and isinstance(node.value, ast.Name)
-            and node.value.id in aliases
-        ):
-            full = f"{aliases[node.value.id]}.{node.attr}"
-            if full.startswith(FORBIDDEN_MODULES):
-                found.append(full)
+    for node in ast.walk(tree):  # attribute chains such as pa.parquet.read_table
+        if not isinstance(node, ast.Attribute):
+            continue
+        full, base = _dotted(node, aliases), _dotted(node.value, aliases)
+        # name the shortest forbidden prefix once: pa.parquet, not also pa.parquet.read_table
+        if full and full.startswith(FORBIDDEN_MODULES):
+            if base and base.startswith(FORBIDDEN_MODULES):
+                continue
+            found.append(full)
     return sorted(set(found))
 
 
@@ -136,6 +165,44 @@ def test_the_checker_catches_bypasses() -> None:
     ]
     assert violations("import pandas as pd") == ["pandas"]
     assert violations("import pyarrow as pa\nfrom finresearch.data.pit import PointInTime") == []
+
+
+def test_the_checker_catches_numpy_reading_a_file() -> None:
+    assert violations("import numpy as np\nx = np.load('x.npy')") == ["numpy.load"]
+    assert violations("import numpy as np\nx = np.loadtxt('x.csv')") == ["numpy.loadtxt"]
+    assert violations("import numpy\nm = numpy.memmap('x')") == ["numpy.memmap"]
+    assert violations("from numpy import genfromtxt") == ["numpy.genfromtxt"]
+    assert violations("from numpy.lib import format") == ["numpy.lib.format"]
+    assert violations("import numpy.lib.npyio") == ["numpy.lib.npyio"]
+    # chains deeper than one attribute, and names taken with from-imports
+    assert violations("import numpy as np\nm = np.lib.format.open_memmap('x')") == [
+        "numpy.lib.format"
+    ]
+    assert violations("import numpy as np\nr = np.rec.fromfile('x')") == ["numpy.rec.fromfile"]
+    assert violations("from numpy import lib as L\nx = L.npyio.load('x')") == ["numpy.lib.npyio"]
+    # computing is allowed
+    allowed = (
+        "import numpy as np\n"
+        "from numpy.random import Generator\n"
+        "x = np.lib.stride_tricks.sliding_window_view(np.arange(4.0), 2)\n"
+        "y = np.frombuffer(b'abcd', np.uint8).mean()\n"
+    )
+    assert violations(allowed) == []
+
+
+@pytest.mark.parametrize("name", NUMPY_READERS)
+def test_each_numpy_reader_named_exists(name: str) -> None:
+    # a misspelt entry would forbid nothing; resolve each in the installed numpy
+    parts = name.split(".")
+    for cut in range(len(parts), 0, -1):
+        try:
+            found: object = importlib.import_module(".".join(parts[:cut]))
+        except ImportError:
+            continue
+        for part in parts[cut:]:
+            found = getattr(found, part)
+        return
+    pytest.fail(f"{name} is not in numpy")
 
 
 @pytest.mark.parametrize(
