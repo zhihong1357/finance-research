@@ -1,6 +1,6 @@
 """What every data source provides: a way to fetch raw responses and a parser for them."""
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -34,12 +34,20 @@ class Adapter:
     name its currency). Such a source sets ``parse_url`` instead, which also
     gets the URL the response was fetched from, as kept in the raw layer.
     ``parse_record`` calls whichever the source has.
+
+    A source whose responses date one another (a vintage is public from the
+    first fetch that showed it) also sets ``parse_history``: it gets every
+    stored response as (content, fetch time, URL), oldest fetch first, and
+    gives one table for each. Merged, those tables are the source's history.
     """
 
     id: str
     fetch: Callable[[Mapping[str, Any], datetime], list[Response]]
     parse: Callable[[bytes, datetime], PitTable] | None = None
     parse_url: Callable[[bytes, datetime, str], PitTable] | None = None
+    parse_history: Callable[[Iterable[tuple[bytes, datetime, str]]], Iterator[PitTable]] | None = (
+        None
+    )
 
     def parse_record(self, content: bytes, fetched_at: datetime, url: str) -> PitTable:
         if self.parse_url is not None:

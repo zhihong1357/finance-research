@@ -69,7 +69,12 @@ def assemble(s: Spec, store: RawStore, records: list[RawRecord]) -> PitTable:
     adapter = ADAPTERS.get(s.source)
     if adapter is None:
         raise RevisedError(f"{s.source} has no adapter")
-    tables = [adapter.parse_record(store.read(r), r.fetched_at, r.url) for r in records]
+    if adapter.parse_history is not None:
+        ordered = sorted(records, key=lambda r: r.fetched_at)
+        items = ((store.read(r), r.fetched_at, r.url) for r in ordered)  # one at a time
+        tables = list(adapter.parse_history(items))
+    else:
+        tables = [adapter.parse_record(store.read(r), r.fetched_at, r.url) for r in records]
     for t in tables:
         if t.name != s.table:
             raise RevisedError(f"{s.source} gave a table {t.name!r}, not {s.table!r}")

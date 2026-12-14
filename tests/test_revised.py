@@ -1,15 +1,17 @@
 import json
-from datetime import datetime
+from datetime import date, datetime
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
 
 from finresearch import revised
 from finresearch.core.time import utc
-from finresearch.data import builds
+from finresearch.data import builds, vintages
 from finresearch.data.raw import RawStore
 from finresearch.data.store import DirectoryRemote, Limits, push
 from finresearch.revised import Spec, Verdict
+from tests.data.test_sheets import workbook
 
 SPEC = Spec("rates.nyfed", "nyfed.reference_rates", 1, "nyfed")
 LIMITS = Limits(
@@ -143,3 +145,42 @@ def test_unknown_tables_are_errors(tmp_path: Path) -> None:
 def test_the_configured_tables_have_adapters() -> None:
     for s in revised.specs().values():
         assert s.source in revised.ADAPTERS
+
+
+RTDSM = Spec("macro.rtdsm", "philly.rtdsm", 1, "rtdsm", vintages.Conflicts.LATEST)
+
+
+def test_a_vintage_seen_early_stays_public_in_later_fetches(tmp_path: Path) -> None:
+    # Made-up workbooks. November's vintage is first fetched on 11-16. December's comes
+    # out early and is already in the 11-30 fetch. The 12-07 fetch has the same three
+    # columns; on its own it dates November's vintage at its bound (December 1) and
+    # December's at the fetch (December 7).
+    first = [["DATE", "ROUTPUT26M10", "ROUTPUT26M11"], ["2026:Q1", 100.0, 100.5]]
+    later = [
+        ["DATE", "ROUTPUT26M10", "ROUTPUT26M11", "ROUTPUT26M12"],
+        ["2026:Q1", 100.0, 100.5, 100.7],
+    ]
+    remote = DirectoryRemote(tmp_path / "remote")
+    store = RawStore(tmp_path / "raw")
+    for when, grid in [
+        (utc(2026, 11, 16, 6, 41), first),
+        (utc(2026, 11, 30, 6, 41), later),
+        (utc(2026, 12, 7, 6, 41), later),
+    ]:
+        store.save(RTDSM.source, "routput", "https://example.invalid", when, workbook(grid))
+    push(tmp_path / "raw", remote, f"raw/{RTDSM.source}", LIMITS, "collect")
+    built = revised.build(RTDSM, remote, LIMITS, tmp_path / "w", utc(2026, 12, 7, 8, 47))
+    assert built.card is not None
+    _, t = builds.load(
+        remote,
+        tmp_path / "read",
+        builds.latest_card_path(remote, "macro.rtdsm", 1, "rtdsm", LIMITS) or "",
+        LIMITS,
+    )
+    # December's 100.7 from the 11-30 fetch on. Dating each column by its own fetch
+    # gave November's 100.5 again from December 1 to 7, then 100.7 once more.
+    assert vintages.revisions(t, "ROUTPUT", date(2026, 1, 1)) == [
+        (utc(2026, 11, 1), Decimal("100.0")),
+        (utc(2026, 11, 16, 6, 41), Decimal("100.5")),
+        (utc(2026, 11, 30, 6, 41), Decimal("100.7")),
+    ]
